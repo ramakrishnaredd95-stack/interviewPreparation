@@ -1,0 +1,118 @@
+# Docker
+# Build a Docker image
+# https://docs.microsoft.com/azure/devops/pipelines/languages/docker
+
+trigger:
+- main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  imageName: flipkartapp
+  acrName: containerregisry111441
+  aksName: flipkartaks
+  rgName: rg-dev
+  location: canadacentral
+  dnsPrefix: flipkartdns
+  nodeCount: 2
+  vmSize: Standard_B2s
+  subscriptionId: 16d60876-2016-4013-9895-cc00224e539c
+
+stages:
+- stage: Build
+  displayName: Build and Push Docker Image
+  jobs:
+  - job: DockerBuild
+    displayName: Docker Build Jobtfstate
+    steps:
+     - task: Docker@2
+       displayName: Build and Push Image
+       inputs:
+         containerRegistry: 'acrservice135'
+         repository: '$(imageName)'
+         command: 'buildAndPush'
+         Dockerfile: '**/Dockerfile'
+         tags: latest
+
+- stage: Terraform
+  dependsOn: Build
+  jobs:
+  - job: Infra
+    steps:
+    - task: TerraformInstaller@1
+      inputs:
+        terraformVersion: '1.6.0'
+    - task: TerraformTask@5
+      displayName: Terraform Init
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        backendServiceArm: 'serviceConnection121'
+        backendAzureRmResourceGroupName: rg-dev
+        backendAzureRmStorageAccountName: storageaccount1212156
+        backendAzureRmContainerName: tfstate
+        backendAzureRmKey: aks.terraform
+        commandOptions: "-reconfigure -input=false"
+        workingDirectory: '$(System.DefaultWorkingDirectory)/terraform'
+    - task: TerraformTask@5
+      displayName: Terraform Apply
+      inputs:
+        provider: 'azurerm'
+        command: 'apply'
+        commandOptions: >
+          -auto-approve
+          -input=false
+          -var "resource_group_name=$(rgName)"
+          -var "location=$(location)"
+          -var "aks_name=$(aksName)"
+          -var "dns_prefix=$(dnsPrefix)"
+          -var "node_count=$(nodeCount)"
+          -var "vm_size=$(vmSize)"
+          -var "acr_id=/subscriptions/$(subscriptionId)/resourceGroups/$(rgName)/providers/Microsoft.ContainerRegistry/registries/$(acrName)"
+        environmentServiceNameAzureRM: 'serviceConnection121'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/terraform'
+
+- stage: Deploy
+  dependsOn: Terraform
+  jobs:
+  - job: DeployApp
+    steps:
+    - task: AzureCLI@2
+      displayName: Wait for AKS + Deploy
+      inputs:
+        azureSubscription: 'serviceConnection121'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          echo "Checking AKS availability..."
+
+          until az aks get-credentials --resource-group $(rgName) --name $(aksName) --overwrite-existing 2>/dev/null; do
+            echo "AKS not ready yet..."
+            sleep 10
+          done
+
+          echo "AKS connected"
+
+          until kubectl get nodes | grep Ready; do
+            echo "Waiting for nodes..."
+            sleep 10
+          done
+
+          echo "Nodes ready"
+
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/flipkart-app
+
+          kubectl get pods
+          kubectl get svc
+
+          while [ -z "$(kubectl get svc flipkart-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}')" ]; do
+            echo "Waiting for LoadBalancer IP..."
+            sleep 10
+          done
+
+          LB_IP=$(kubectl get svc flipkart-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          echo "APPLICATION URL: http://$LB_IP"
+
+
